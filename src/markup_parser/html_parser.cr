@@ -1,0 +1,726 @@
+module MarkupParser
+  # :nodoc:
+  #
+  # Lenient HTML parser. It follows the spirit of the HTML tree construction
+  # rules (implied `<html>`/`<head>`/`<body>`, void elements, implied end
+  # tags, raw text elements) without implementing the full HTML5 algorithm.
+  class HTMLParser
+    MAX_DEPTH = 512
+
+    VOID_ELEMENTS     = Serializer::VOID_ELEMENTS
+    RAW_TEXT_ELEMENTS = Serializer::RAW_TEXT_ELEMENTS
+    RCDATA_ELEMENTS   = Set{"title", "textarea"}
+    HEAD_ELEMENTS     = Set{
+      "base", "basefont", "bgsound", "link", "meta", "title", "script", "style", "noscript", "noframes",
+    }
+    HEADINGS = Set{"h1", "h2", "h3", "h4", "h5", "h6"}
+
+    # Start tags that close an open `<p>`.
+    P_CLOSERS = Set{
+      "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl",
+      "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol",
+      "p", "section", "summary", "ul", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "listing", "form",
+      "table", "hr", "xmp", "plaintext", "li", "dd", "dt",
+    }
+
+    # Elements that implied end tags and stray end tags never reach across.
+    SCOPE_BOUNDARIES = Set{"html", "table", "td", "th", "caption", "template", "object", "applet", "marquee"}
+    TABLE_BOUNDARIES = Set{"html", "table", "template"}
+    TABLE_PARTS      = Set{"table", "caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}
+    TABLE_SECTIONS   = Set{"thead", "tbody", "tfoot"}
+
+    NO_NAMES = [] of String
+
+    private enum Mode
+      BeforeHead
+      InHead
+      AfterHead
+      InBody
+    end
+
+    @s : Scanner
+    @html : Element?
+    @head : Element?
+    @body : Element?
+
+    def initialize(source : String)
+      source = source.scrub unless source.valid_encoding?
+      source = source.gsub("\r\n", "\n").tr("\r", "\n") if source.includes?('\r')
+      @s = Scanner.new(source)
+      @doc = Document.new(html: true)
+      @stack = [] of Element
+      @mode = Mode::BeforeHead
+      # Number of open <svg>/<math> elements.
+      @foreign = 0
+      # How many elements of each name are on the stack, so that looking for
+      # an element that is not open costs nothing.
+      @open = Hash(String, Int32).new(0)
+    end
+
+    def parse : Document
+      @s.advance if @s.peek == '\ufeff'
+      until @s.eof?
+        if @s.peek == '<'
+          parse_markup
+        else
+          handle_text(read_text(stop_at_tag: true))
+        end
+      end
+      open_head if @mode.before_head?
+      close_head if @mode.in_head?
+      open_body if @mode.after_head?
+      @doc
+    end
+
+    # --- tokenizer --------------------------------------------------------
+
+    private def parse_markup : Nil
+      following = @s.byte_at?(@s.pos + 1)
+      if following == 0x21 # !
+        if @s.starts_with?("<!--")
+          handle_comment(scan_comment)
+        elsif @s.starts_with_ci?("<!doctype")
+          parse_doctype
+        elsif @foreign > 0 && @s.starts_with?("<![CDATA[")
+          @s.skip(9)
+          close = @s.index("]]>")
+          handle_text(@s.slice(@s.pos, close || @s.size))
+          @s.pos = close ? close + 3 : @s.size
+        else
+          @s.skip(2)
+          handle_comment(scan_bogus_comment)
+        end
+      elsif following == 0x2f # /
+        after = @s.byte_at?(@s.pos + 2)
+        if ascii_letter?(after)
+          @s.skip(2)
+          name = read_tag_name
+          close = @s.index(">")
+          @s.pos = close ? close + 1 : @s.size
+          handle_end(name)
+        elsif after == 0x3e
+          @s.skip(3)
+        elsif after.nil?
+          @s.skip(2)
+          handle_text("</")
+        else
+          @s.skip(2)
+          handle_comment(scan_bogus_comment)
+        end
+      elsif following == 0x3f # ?
+        @s.skip(1)
+        handle_comment(scan_bogus_comment)
+      elsif ascii_letter?(following)
+        parse_start_tag
+      else
+        @s.skip(1)
+        handle_text("<")
+      end
+    end
+
+    private def parse_start_tag : Nil
+      @s.skip(1)
+      name = read_tag_name
+      attributes = [] of Attribute
+      self_closing = false
+      loop do
+        skip_space
+        break if @s.eof?
+        char = @s.peek
+        if char == '>'
+          @s.skip(1)
+          break
+        end
+        if char == '/'
+          @s.skip(1)
+          if @s.peek == '>'
+            @s.skip(1)
+            self_closing = true
+            break
+          end
+          next
+        end
+        attribute_name = read_attribute_name
+        skip_space
+        value = ""
+        if @s.peek == '='
+          @s.skip(1)
+          skip_space
+          value = read_attribute_value
+        end
+        # The first occurrence of an attribute wins.
+        unless attributes.any? { |attribute| attribute.name == attribute_name }
+          attributes << Attribute.new(attribute_name, value)
+        end
+      end
+      handle_start(name, attributes, self_closing)
+    end
+
+    private def read_tag_name : String
+      start = @s.pos
+      until @s.eof?
+        char = @s.peek
+        break if space?(char) || char == '/' || char == '>'
+        @s.advance
+      end
+      ascii_downcase(@s.slice(start, @s.pos))
+    end
+
+    private def read_attribute_name : String
+      start = @s.pos
+      # A leading '=' is part of the name.
+      @s.advance
+      until @s.eof?
+        char = @s.peek
+        break if space?(char) || char == '/' || char == '>' || char == '='
+        @s.advance
+      end
+      ascii_downcase(@s.slice(start, @s.pos))
+    end
+
+    private def read_attribute_value : String
+      quote = @s.peek
+      quoted = quote == '"' || quote == '\''
+      @s.skip(1) if quoted
+      String.build do |io|
+        until @s.eof?
+          char = @s.peek
+          if quoted
+            if char == quote
+              @s.skip(1)
+              break
+            end
+          elsif space?(char) || char == '>'
+            break
+          end
+          if char == '&'
+            read_char_reference(io, in_attribute: true)
+          else
+            io << char
+            @s.advance
+          end
+        end
+      end
+    end
+
+    # Reads text with character references decoded, up to the next `<`
+    # (or to the end of input when *stop_at_tag* is false).
+    private def read_text(stop_at_tag : Bool) : String
+      String.build do |io|
+        until @s.eof?
+          char = @s.peek
+          break if stop_at_tag && char == '<'
+          if char == '&'
+            read_char_reference(io, in_attribute: false)
+          else
+            io << char
+            @s.advance
+          end
+        end
+      end
+    end
+
+    private def read_char_reference(io : IO, in_attribute : Bool) : Nil
+      start = @s.pos
+      @s.skip(1)
+      if @s.peek == '#'
+        @s.skip(1)
+        base = 10
+        if @s.peek == 'x' || @s.peek == 'X'
+          @s.skip(1)
+          base = 16
+        end
+        code = 0_i64
+        digits = 0
+        while digit = @s.peek.to_i?(base)
+          code = code * base + digit if code <= 0x10ffff
+          digits += 1
+          @s.skip(1)
+        end
+        if digits == 0
+          @s.pos = start + 1
+          io << '&'
+        else
+          @s.skip(1) if @s.peek == ';'
+          io << Entities.numeric(code)
+        end
+        return
+      end
+
+      name_start = @s.pos
+      while @s.peek.ascii_alphanumeric?
+        @s.skip(1)
+      end
+      name = @s.slice(name_start, @s.pos)
+      if @s.peek == ';' && (char = Entities.named(name))
+        @s.skip(1)
+        io << char
+        return
+      end
+
+      # Legacy references may omit the semicolon: take the longest known name.
+      size = Math.min(name.bytesize, Entities::LEGACY_MAX_SIZE)
+      while size >= 2
+        if char = Entities.legacy(name.byte_slice(0, size))
+          # In attributes "&copy=1" and "&copyright" are left alone.
+          break if in_attribute && (size < name.bytesize || @s.peek == '=')
+          @s.pos = name_start + size
+          @s.skip(1) if @s.peek == ';'
+          io << char
+          return
+        end
+        size -= 1
+      end
+      @s.pos = start + 1
+      io << '&'
+    end
+
+    private def scan_comment : String
+      @s.skip(4)
+      if @s.starts_with?(">")
+        @s.skip(1)
+        return ""
+      elsif @s.starts_with?("->")
+        @s.skip(2)
+        return ""
+      end
+      close = @s.index("-->")
+      close_bang = @s.index("--!>")
+      if close_bang && (close.nil? || close_bang < close)
+        content = @s.slice(@s.pos, close_bang)
+        @s.pos = close_bang + 4
+      elsif close
+        content = @s.slice(@s.pos, close)
+        @s.pos = close + 3
+      else
+        content = @s.slice(@s.pos, @s.size)
+        @s.pos = @s.size
+      end
+      content
+    end
+
+    private def scan_bogus_comment : String
+      close = @s.index(">")
+      content = @s.slice(@s.pos, close || @s.size)
+      @s.pos = close ? close + 1 : @s.size
+      content
+    end
+
+    private def parse_doctype : Nil
+      @s.skip(9)
+      skip_space
+      start = @s.pos
+      until @s.eof? || space?(@s.peek) || @s.peek == '>'
+        @s.advance
+      end
+      name = ascii_downcase(@s.slice(start, @s.pos))
+      skip_space
+      public_id = system_id = nil
+      if @s.starts_with_ci?("public")
+        @s.skip(6)
+        skip_space
+        public_id = read_doctype_literal
+        skip_space
+        system_id = read_doctype_literal
+      elsif @s.starts_with_ci?("system")
+        @s.skip(6)
+        skip_space
+        system_id = read_doctype_literal
+      end
+      close = @s.index(">")
+      @s.pos = close ? close + 1 : @s.size
+      if @mode.before_head? && @html.nil? && @doc.doctype.nil?
+        @doc << DocumentType.new(name, public_id, system_id)
+      end
+    end
+
+    private def read_doctype_literal : String?
+      quote = @s.peek
+      return nil unless quote == '"' || quote == '\''
+      @s.skip(1)
+      start = @s.pos
+      until @s.eof? || @s.peek == quote || @s.peek == '>'
+        @s.advance
+      end
+      value = @s.slice(start, @s.pos)
+      @s.skip(1) if @s.peek == quote
+      value
+    end
+
+    # Reads the content of a raw text element through its end tag.
+    private def read_raw_text(name : String, decode : Bool) : String
+      start = @s.pos
+      stop = after = @s.size
+      unless name == "plaintext"
+        from = start
+        while found = @s.index("</", from)
+          terminator = @s.byte_at?(found + 2 + name.bytesize)
+          if @s.starts_with_ci?(name, found + 2) && (terminator.nil? || terminator == 0x3e || terminator == 0x2f || space_byte?(terminator))
+            stop = found
+            close = @s.index(">", found)
+            after = close ? close + 1 : @s.size
+            break
+          end
+          from = found + 2
+        end
+      end
+      raw = @s.slice(start, stop)
+      @s.pos = after
+      return raw unless decode && raw.includes?('&')
+
+      saved = @s
+      @s = Scanner.new(raw)
+      decoded = read_text(stop_at_tag: false)
+      @s = saved
+      decoded
+    end
+
+    # --- tree construction ------------------------------------------------
+
+    private def handle_text(text : String) : Nil
+      return if text.empty?
+      if @mode.in_body?
+        current.append_text(text)
+        return
+      end
+
+      # Outside <body> only whitespace stays where it is; anything else moves
+      # the parser forward.
+      leading = 0
+      while leading < text.bytesize && space_byte?(text.to_unsafe[leading])
+        leading += 1
+      end
+      current.append_text(text.byte_slice(0, leading)) unless @mode.before_head?
+      rest = text.byte_slice(leading)
+      return if rest.empty?
+      case @mode
+      in .before_head? then open_head
+      in .in_head?     then close_head
+      in .after_head?  then open_body
+      in .in_body?
+      end
+      handle_text(rest)
+    end
+
+    private def handle_comment(content : String) : Nil
+      (@stack.last? || @doc) << Comment.new(content)
+    end
+
+    private def handle_start(name : String, attributes : Array(Attribute), self_closing : Bool) : Nil
+      case @mode
+      in .before_head?
+        case name
+        when "html"
+          open_html(attributes)
+        when "head"
+          open_head(attributes)
+        else
+          open_head
+          handle_start(name, attributes, self_closing)
+        end
+      in .in_head?
+        if name == "html"
+          merge_attributes(@html, attributes)
+        elsif name == "head"
+          # ignored
+        elsif HEAD_ELEMENTS.includes?(name)
+          insert_element(name, attributes, self_closing)
+        else
+          close_head
+          handle_start(name, attributes, self_closing)
+        end
+      in .after_head?
+        case name
+        when "html"
+          merge_attributes(@html, attributes)
+        when "head"
+          # ignored
+        when "body", "frameset"
+          open_body(name, attributes)
+        else
+          if HEAD_ELEMENTS.includes?(name) && name != "noscript" && (head = @head)
+            # Head content after </head> still belongs to the head.
+            push(head)
+            insert_element(name, attributes, self_closing)
+            truncate(1)
+          else
+            open_body
+            handle_start(name, attributes, self_closing)
+          end
+        end
+      in .in_body?
+        in_body_start(name, attributes, self_closing)
+      end
+    end
+
+    private def handle_end(name : String) : Nil
+      case @mode
+      in .before_head?
+        if name.in?("head", "body", "html", "br")
+          open_head
+          handle_end(name)
+        end
+      in .in_head?
+        case name
+        when "head"
+          close_head
+        when "noscript"
+          truncate(@stack.size - 1) if current.name == "noscript"
+        when "body", "html", "br"
+          close_head
+          handle_end(name)
+        end
+      in .after_head?
+        if name.in?("body", "html", "br")
+          open_body
+          handle_end(name)
+        end
+      in .in_body?
+        in_body_end(name)
+      end
+    end
+
+    private def in_body_start(name : String, attributes : Array(Attribute), self_closing : Bool) : Nil
+      case name
+      when "html"
+        merge_attributes(@html, attributes)
+        return
+      when "body"
+        body = @body
+        merge_attributes(body, attributes) if body && body.name == "body"
+        return
+      when "head", "frameset"
+        return
+      end
+
+      if @foreign == 0
+        close_implied(name)
+        parent_name = current.name
+        case name
+        when "tr"
+          push_new("tbody") if parent_name == "table"
+        when "td", "th"
+          if parent_name == "table"
+            push_new("tbody")
+            push_new("tr")
+          elsif TABLE_SECTIONS.includes?(parent_name)
+            push_new("tr")
+          end
+        when "col"
+          push_new("colgroup") if parent_name == "table"
+        end
+      end
+      insert_element(name, attributes, self_closing)
+    end
+
+    private def in_body_end(name : String) : Nil
+      case name
+      when "body", "html"
+        # Later content still goes into the body.
+        return
+      when "br"
+        in_body_start("br", [] of Attribute, false)
+        return
+      when "p"
+        in_body_start("p", [] of Attribute, false) unless open_in_scope?("p")
+      end
+
+      heading = HEADINGS.includes?(name)
+      return unless heading ? HEADINGS.any? { |h| @open[h] > 0 } : @open[name] > 0
+      boundaries = TABLE_PARTS.includes?(name) ? TABLE_BOUNDARIES : SCOPE_BOUNDARIES
+      index = @stack.size - 1
+      while index >= 2
+        open_name = @stack[index].name
+        if open_name == name || (heading && HEADINGS.includes?(open_name))
+          truncate(index)
+          return
+        end
+        # A stray end tag does not close anything outside its scope.
+        return if boundaries.includes?(open_name)
+        index -= 1
+      end
+    end
+
+    # Closes the elements a start tag implicitly ends, e.g. a new `<li>`
+    # closes the previous one.
+    private def close_implied(name : String) : Nil
+      case name
+      when "li"
+        close_open({"li"}, {"ul", "ol"})
+      when "dd", "dt"
+        close_open({"dd", "dt"}, {"dl"})
+      when "option"
+        truncate(@stack.size - 1) if current.name == "option"
+      when "optgroup"
+        truncate(@stack.size - 1) if current.name == "option"
+        truncate(@stack.size - 1) if current.name == "optgroup"
+      when "a", "nobr", "button"
+        close_open({name}, NO_NAMES)
+      when "rb", "rp", "rt", "rtc"
+        close_open({"rb", "rp", "rt"}, {"ruby"})
+      when "caption", "colgroup", "thead", "tbody", "tfoot"
+        close_open({"caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}, NO_NAMES)
+      when "tr"
+        close_open({"caption", "colgroup", "tr", "td", "th"}, NO_NAMES)
+      when "td", "th"
+        close_open({"caption", "colgroup", "td", "th"}, NO_NAMES)
+      when "col"
+        close_open({"caption", "thead", "tbody", "tfoot", "tr", "td", "th"}, NO_NAMES)
+      end
+      close_open({"p"}, {"button"}) if P_CLOSERS.includes?(name)
+      truncate(@stack.size - 1) if HEADINGS.includes?(name) && HEADINGS.includes?(current.name)
+    end
+
+    # Pops through the outermost open element named in *names*, looking no
+    # further than the nearest scope boundary.
+    private def close_open(names : Enumerable(String), extra_boundaries : Enumerable(String)) : Nil
+      return unless names.any? { |candidate| @open[candidate] > 0 }
+      target = nil
+      index = @stack.size - 1
+      while index >= 2
+        open_name = @stack[index].name
+        if names.includes?(open_name)
+          target = index
+        elsif SCOPE_BOUNDARIES.includes?(open_name) || extra_boundaries.includes?(open_name)
+          break
+        end
+        index -= 1
+      end
+      truncate(target) if target
+    end
+
+    private def open_in_scope?(name : String) : Bool
+      return false unless @open[name] > 0
+      index = @stack.size - 1
+      while index >= 2
+        open_name = @stack[index].name
+        return true if open_name == name
+        return false if SCOPE_BOUNDARIES.includes?(open_name) || open_name == "button"
+        index -= 1
+      end
+      false
+    end
+
+    private def insert_element(name : String, attributes : Array(Attribute), self_closing : Bool) : Nil
+      element = Element.new(name)
+      element.attributes.concat(attributes)
+      current << element
+
+      if @foreign > 0 || name == "svg" || name == "math"
+        push(element) unless self_closing
+        return
+      end
+      return if VOID_ELEMENTS.includes?(name)
+
+      if RAW_TEXT_ELEMENTS.includes?(name)
+        element.append_text(read_raw_text(name, decode: false))
+      elsif RCDATA_ELEMENTS.includes?(name)
+        skip_newline if name == "textarea"
+        element.append_text(read_raw_text(name, decode: true))
+      else
+        push(element)
+        skip_newline if name == "pre" || name == "listing"
+      end
+    end
+
+    private def open_html(attributes : Array(Attribute)? = nil) : Element
+      if html = @html
+        merge_attributes(html, attributes) if attributes
+        return html
+      end
+      html = Element.new("html")
+      html.attributes.concat(attributes) if attributes
+      @doc << html
+      @stack << html
+      @html = html
+    end
+
+    private def open_head(attributes : Array(Attribute)? = nil) : Nil
+      html = open_html
+      head = Element.new("head")
+      head.attributes.concat(attributes) if attributes
+      html << head
+      @stack << head
+      @head = head
+      @mode = Mode::InHead
+    end
+
+    private def close_head : Nil
+      truncate(1)
+      @mode = Mode::AfterHead
+    end
+
+    private def open_body(name : String = "body", attributes : Array(Attribute)? = nil) : Nil
+      body = Element.new(name)
+      body.attributes.concat(attributes) if attributes
+      current << body
+      @stack << body
+      @body = body
+      @mode = Mode::InBody
+    end
+
+    private def merge_attributes(element : Element?, attributes : Array(Attribute)) : Nil
+      return unless element
+      attributes.each do |attribute|
+        element.attributes << attribute unless element.has_attribute?(attribute.name)
+      end
+    end
+
+    private def current : Element
+      @stack.last
+    end
+
+    private def push_new(name : String) : Nil
+      element = Element.new(name)
+      current << element
+      push(element)
+    end
+
+    # Past the depth limit elements are still added to the tree, as siblings.
+    private def push(element : Element) : Nil
+      return if @stack.size >= MAX_DEPTH
+      @stack << element
+      @open[element.name] += 1
+      @foreign += 1 if element.name == "svg" || element.name == "math"
+    end
+
+    private def truncate(size : Int32) : Nil
+      while @stack.size > size
+        element = @stack.pop
+        @open[element.name] -= 1 if @open[element.name] > 0
+        @foreign -= 1 if element.name == "svg" || element.name == "math"
+      end
+    end
+
+    # --- lexical helpers --------------------------------------------------
+
+    private def skip_space : Nil
+      while space_byte?(@s.byte_at?(@s.pos))
+        @s.skip(1)
+      end
+    end
+
+    private def skip_newline : Nil
+      @s.skip(1) if @s.peek == '\n'
+    end
+
+    private def space?(char : Char) : Bool
+      char == ' ' || char == '\n' || char == '\t' || char == '\f' || char == '\r'
+    end
+
+    private def space_byte?(byte : UInt8?) : Bool
+      byte == 0x20 || byte == 0x0a || byte == 0x09 || byte == 0x0c || byte == 0x0d
+    end
+
+    private def ascii_letter?(byte : UInt8?) : Bool
+      !byte.nil? && (0x41 <= byte <= 0x5a || 0x61 <= byte <= 0x7a)
+    end
+
+    private def ascii_downcase(string : String) : String
+      return string unless string.each_byte.any? { |byte| 0x41 <= byte <= 0x5a }
+      String.build(string.bytesize) do |io|
+        string.each_char { |char| io << (char.ascii_uppercase? ? char.downcase : char) }
+      end
+    end
+  end
+end

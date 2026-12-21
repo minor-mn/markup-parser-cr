@@ -1,0 +1,7 @@
+name: markup_parser
+version: 0.0.1
+
+description: |
+  Lightweight XML/HTML parser written in pure Crystal.
+
+crystal: ">= 1.10.0"
