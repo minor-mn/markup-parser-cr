@@ -99,13 +99,16 @@ module MarkupParser
       insert(@children.size, node)
     end
 
-    # Inserts *node* before the child at *index*.
+    # Inserts *node* before the child at *index*. A negative index counts from
+    # the end, `-1` appends. Raises `IndexError` when *index* is out of range.
     def insert(index : Int32, node : Node) : self
       ancestor : Node? = self
       while ancestor
         raise ArgumentError.new("Cannot insert a node into itself or its own descendant") if ancestor.same?(node)
         ancestor = ancestor.parent
       end
+      index += @children.size + 1 if index < 0
+      raise IndexError.new unless 0 <= index <= @children.size
       if node.parent.same?(self)
         current = @children.index!(&.same?(node))
         index -= 1 if current < index
@@ -242,9 +245,20 @@ module MarkupParser
 
   class Attribute
     property name : String
-    property value : String
+    getter value : String
 
-    def initialize(@name : String, @value : String)
+    # :nodoc:
+    #
+    # Byte ranges (offset, size) of *value* holding references to entities that
+    # could not be expanded. They are serialized as references, not as text.
+    getter references : Array({Int32, Int32})?
+
+    def initialize(@name : String, @value : String, @references : Array({Int32, Int32})? = nil)
+    end
+
+    def value=(@value : String) : String
+      @references = nil
+      @value
     end
 
     def_equals_and_hash name, value
