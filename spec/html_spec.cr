@@ -139,7 +139,7 @@ describe "MarkupParser.parse_html" do
 
   it "honors self-closing tags inside svg" do
     body(%(<svg viewBox="0 0 1 1"><g><circle r="1"/><title>t<b>x</b></title></g></svg><p>after)).should eq(
-      %(<svg viewbox="0 0 1 1"><g><circle r="1"></circle><title>t<b>x</b></title></g></svg><p>after</p>))
+      %(<svg viewBox="0 0 1 1"><g><circle r="1"></circle><title>t<b>x</b></title></g></svg><p>after</p>))
   end
 
   it "survives hostile input" do
@@ -159,6 +159,70 @@ describe "MarkupParser.parse_html" do
     sjis = %(<meta charset="Shift_JIS"><p>).to_slice + Bytes[0x93, 0xfa, 0x96, 0x7b] + "</p>".to_slice
     MarkupParser.parse_html(sjis).find("p").not_nil!.text.should eq("日本")
     MarkupParser.parse_html(IO::Memory.new("<p>é</p>")).find("p").not_nil!.text.should eq("é")
+  end
+
+  it "decodes the Windows extensions of Japanese encodings" do
+    page = ->(charset : String, bytes : Bytes) do
+      source = %(<meta charset="#{charset}"><p>).to_slice + bytes + "</p>".to_slice
+      MarkupParser.parse_html(source).find("p").not_nil!.text
+    end
+    sjis = Bytes[0x87, 0x40, 0xfb, 0xfc, 0x5c, 0x7e]
+    page.call("Shift_JIS", sjis).should eq("①髙\\~")
+    page.call("x-sjis", sjis).should eq("①髙\\~")
+    page.call("EUC-JP", Bytes[0xad, 0xa1, 0xc6, 0xfc]).should eq("①日")
+    page.call("iso-8859-1", Bytes[0x93, 0xe9]).should eq("“é")
+    page.call("utf-16", "é".to_slice).should eq("é")
+    page.call("bogus", "é".to_slice).should eq("é")
+  end
+
+  it "ends comments at the first terminator" do
+    body("<p><!--a--!>b<!--c-->d<!--e--f--->g").should eq("<p><!--a-->b<!--c-->d<!--e--f--->g</p>")
+  end
+
+  it "keeps many small pieces linear" do
+    # Quadratic behavior would take minutes here.
+    MarkupParser.parse_html("<!--a-->" * 200_000).children.size.should eq(200_001)
+    MarkupParser.parse_html("< " * 200_000).body.not_nil!.children.size.should eq(1)
+    MarkupParser.parse_html("a</b>" * 200_000).body.not_nil!.text.size.should eq(200_000)
+    many = String.build { |io| 100_000.times { |i| io << " a" << i << "=1" } }
+    MarkupParser.parse_html("<p#{many} a5=2>").find("p").not_nil!.attributes.size.should eq(100_000)
+  end
+
+  it "does not turn escaped text in svg into markup" do
+    source = "<svg><style>&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;</style></svg>"
+    doc = MarkupParser.parse_html(source)
+    doc.body.not_nil!.to_html.should eq("<body><svg><style>&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;</style></svg></body>")
+    doc.find("style").not_nil!.to_html.should start_with("<style>&lt;/style&gt;")
+    body("<svg><foreignObject><style>a>b</style></foreignObject></svg>").should eq(
+      "<svg><foreignObject><style>a>b</style></foreignObject></svg>")
+  end
+
+  it "parses HTML inside foreignObject" do
+    body("<p>o<svg><foreignObject><p>a<br>b<p>c</div></foreignObject><linearGradient gradientUnits=x /></svg>d").should eq(
+      %(<p>o<svg><foreignObject><p>a<br>b</p><p>c</p></foreignObject><linearGradient gradientUnits="x"></linearGradient></svg>d</p>))
+    body("<svg><foreignObject><b>x</svg>y").should eq("<svg><foreignObject><b>x</b></foreignObject></svg>y")
+  end
+
+  it "keeps templates in the head" do
+    doc = MarkupParser.parse_html("<head><template><p>x<p>y</template><meta name=a><title>t</title></head><body class=c>z")
+    doc.to_html.should eq(%(<html><head><template><p>x</p><p>y</p></template><meta name="a"><title>t</title></head><body class="c">z</body></html>\n))
+    doc = MarkupParser.parse_html("<head></head><template><p>x</template><body class=c>z")
+    doc.to_html.should eq(%(<html><head><template><p>x</p></template></head><body class="c">z</body></html>\n))
+    MarkupParser.parse_html("<head></head><template>x").body.not_nil!.children.should be_empty
+  end
+
+  it "is stable when serialized and parsed again" do
+    html = MarkupParser.parse_html("<!DOCTYPE html>\n<p>a</p>\n</body>\n</html>\n<!--end-->\n").to_html
+    html.should eq("<!DOCTYPE html>\n<html><head></head><body><p>a</p>\n\n</body></html>\n<!--end-->\n")
+    MarkupParser.parse_html(html).to_html.should eq(html)
+  end
+
+  it "serializes any tree as well-formed XML" do
+    doc = MarkupParser.parse_html(%(<!DOCTYPE html PUBLIC "x"><p <a "b=1><!--a--b--->\u0001<svg><c"d/></svg>))
+    xml = doc.to_xml
+    xml.should contain(%(<!DOCTYPE html PUBLIC "x" "">))
+    xml.should contain(%(<p U00003Ca="" U000022b="1"><!--a- -b- -->\ufffd<svg><cU000022d/></svg></p>))
+    MarkupParser.parse_xml(xml).to_xml.should eq(xml)
   end
 
   it "serializes as HTML by default and as XML on request" do

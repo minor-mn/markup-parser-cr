@@ -125,6 +125,47 @@ describe "MarkupParser.parse_xml" do
     MarkupParser.parse_xml(utf16).root.not_nil!.text.should eq("日本")
   end
 
+  it "decodes vendor characters in Shift_JIS" do
+    head = %(<?xml version="1.0" encoding="Shift_JIS"?><a>).to_slice
+    MarkupParser.parse_xml(head + Bytes[0x87, 0x40] + "</a>".to_slice).root.not_nil!.text.should eq("①")
+    expect_raises(MarkupParser::ParseError, "not valid shift_jis") do
+      MarkupParser.parse_xml(head + Bytes[0x87, 0x20] + "</a>".to_slice)
+    end
+  end
+
+  it "accepts every kind of declaration" do
+    MarkupParser.parse_xml(<<-XML).root.not_nil!.name.should eq("a")
+      <!DOCTYPE a [
+        <!ELEMENT a (b, (c | d)+, e?)*>
+        <!ELEMENT b ( #PCDATA )><!ELEMENT c (#PCDATA)*><!ELEMENT d EMPTY><!ELEMENT e ANY >
+        <!ATTLIST a>
+        <!ATTLIST a x CDATA #IMPLIED y (1|two | 3) "1" z NOTATION (n) #REQUIRED
+                    w NMTOKENS #FIXED 'p &amp; &#65;'>
+        <!NOTATION n SYSTEM "n"><!NOTATION m PUBLIC "m"><!NOTATION o PUBLIC "o" "o">
+        <!ENTITY % p "x"><!ENTITY % q SYSTEM "q">
+        <!ENTITY img SYSTEM "i.png" NDATA n>
+      ]><a/>
+      XML
+  end
+
+  it "allows a carriage return from a character reference in an entity" do
+    root(%(<!DOCTYPE a [<!ENTITY e "x&#13;">]><a>&e;</a>)).text.should eq("x\r")
+  end
+
+  it "keeps unexpanded references in attributes" do
+    a = root(%(<!DOCTYPE a SYSTEM "a.dtd" [<!ENTITY i "[&ext;]">]><a b="1 &amp; &i; é &two;" c="&amp;ext;"/>))
+    a["b"].should eq("1 & [&ext;] é &two;")
+    a.to_xml.should eq(%(<a b="1 &amp; [&ext;] é &two;" c="&amp;ext;"/>))
+    a["b"] = "&ext;"
+    a.to_xml.should start_with(%(<a b="&amp;ext;"))
+  end
+
+  it "reads many attributes in linear time" do
+    many = String.build { |io| 100_000.times { |i| io << " a" << i << "='1'" } }
+    root("<a#{many}/>").attributes.size.should eq(100_000)
+    error("<a#{many} a5='2'/>")
+  end
+
   describe "errors" do
     it "reports the position" do
       e = error("<a>\n  <b>text</c>\n</a>")
@@ -156,6 +197,35 @@ describe "MarkupParser.parse_xml" do
       error(" <?xml version='1.0'?><a/>")
       error("<?xml encoding='UTF-8'?><a/>")
       error("\xff<a/>")
+    end
+
+    it "rejects invalid characters everywhere" do
+      ["\u0001", "\uffff"].each do |char|
+        error("<a>#{char}</a>")
+        error("<a><![CDATA[#{char}]]></a>")
+        error("<a><!--#{char}--></a>")
+        error("<a><?p #{char}?></a>")
+        error("<a b='#{char}'/>")
+        error(%(<!DOCTYPE a SYSTEM "#{char}"><a/>))
+      end
+      root("<a>\ufffd\uff01</a>").text.should eq("\ufffd\uff01")
+    end
+
+    it "rejects a malformed XML declaration" do
+      error(%(<?xml encoding="UTF-8" version="1.0"?><a/>))
+      error(%(<?xml version="1.0" standalone="yes" encoding="UTF-8"?><a/>))
+      error(%(<?xml version="1.0" version="1.0"?><a/>))
+      error(%(<?xml version="1.0" encoding="!!"?><a/>))
+    end
+
+    it "rejects malformed declarations in the DOCTYPE" do
+      [
+        "<!ELEMENT !!!>", "<!ELEMENT a>", "<!ELEMENT a FOO>", "<!ELEMENT a (b,c|d)>", "<!ELEMENT a (b>",
+        "<!ELEMENT a (#PCDATA|b)>", "<!ELEMENT a ()>", "<!ATTLIST a b>", "<!ATTLIST a b FOO #IMPLIED>",
+        "<!ATTLIST a b CDATA '<'>", "<!ATTLIST a b CDATA #FOO>", "<!ATTLIST a b (x", "<!NOTATION n>",
+        %(<!ENTITY e "a & b">), %(<!ENTITY e "100%">), "<!ENTITY e FOO>", %(<!ENTITY e PUBLIC "x">),
+        %(<!ENTITY % p "x" y>),
+      ].each { |declaration| error("<!DOCTYPE a [#{declaration}]><a/>") }
     end
 
     it "rejects recursive entities" do
@@ -212,6 +282,18 @@ describe "MarkupParser.parse_xml" do
       a.to_xml.should eq("<a><d>t</d><b/></a>")
 
       expect_raises(ArgumentError) { d << a }
+    end
+
+    it "leaves the tree alone when the index is out of range" do
+      a = root("<a><b/><c/></a>")
+      b = a.elements[0]
+      expect_raises(IndexError) { a.insert(3, b) }
+      expect_raises(IndexError) { a.insert(-4, b) }
+      a.to_xml.should eq("<a><b/><c/></a>")
+      a.insert(-1, b)
+      a.to_xml.should eq("<a><c/><b/></a>")
+      a.insert(-2, MarkupParser::Element.new("d"))
+      a.to_xml.should eq("<a><c/><d/><b/></a>")
     end
   end
 end

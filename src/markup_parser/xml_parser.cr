@@ -8,6 +8,8 @@ module MarkupParser
     MAX_ENTITY_DEPTH     =         40
     MAX_ENTITY_EXPANSION = 10_000_000
 
+    ATTRIBUTE_TYPES = Set{"CDATA", "ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NMTOKEN", "NMTOKENS"}
+
     PREDEFINED = {"lt" => "<", "gt" => ">", "amp" => "&", "apos" => "'", "quot" => "\""}
 
     @s : Scanner
@@ -29,6 +31,8 @@ module MarkupParser
       @depth = 0
       # Character data waiting to be added to the element being parsed.
       @text = IO::Memory.new
+      # Unexpanded entity references in the attribute value being parsed.
+      @attribute_references = [] of {Int32, Int32}
     end
 
     def parse : Document
@@ -40,7 +44,7 @@ module MarkupParser
         parse_misc
       end
       fail "Document has no root element" if @s.eof?
-      fail "Expected the root element" unless @s.peek == '<' && name_start?(char_at(@s.pos + 1))
+      fail "Expected the root element" unless @s.peek == '<' && Chars.name_start?(char_at(@s.pos + 1))
       parse_element(@doc)
       parse_misc
       fail "Unexpected content after the root element" unless @s.eof?
@@ -52,7 +56,8 @@ module MarkupParser
     private def parse_xml_declaration : Nil
       return unless @s.starts_with?("<?xml") && space_byte?(@s.byte_at?(@s.pos + 5))
       @s.skip(5)
-      seen = [] of String
+      # Position of the last pseudo-attribute; they have a fixed order.
+      last = -1
       loop do
         had_space = skip_space
         break if @s.starts_with?("?>")
@@ -63,19 +68,20 @@ module MarkupParser
         expect('=')
         skip_space
         value = parse_literal
-        fail("Duplicate '#{name}' in XML declaration", at) if seen.includes?(name)
-        seen << name
+        order = {"version", "encoding", "standalone"}.index(name)
+        fail("Unknown '#{name}' in XML declaration", at) unless order
+        fail("Misplaced '#{name}' in XML declaration", at) if order <= last || (last < 0 && order > 0)
+        last = order
         case name
         when "version"
           fail("Unsupported XML version '#{value}'", at) unless value.matches?(/\A1\.\d+\z/)
           @doc.version = value
         when "encoding"
+          fail("Invalid encoding name '#{value}'", at) unless value.matches?(/\A[A-Za-z][A-Za-z0-9._-]*\z/)
           @doc.encoding = value
         when "standalone"
           fail("standalone must be 'yes' or 'no'", at) unless value.in?("yes", "no")
           @doc.standalone = value == "yes"
-        else
-          fail("Unknown '#{name}' in XML declaration", at)
         end
       end
       @s.skip(2)
@@ -102,17 +108,8 @@ module MarkupParser
       name = parse_name
       skip_space
       public_id = system_id = nil
-      if @s.starts_with?("PUBLIC")
-        @s.skip(6)
-        require_space
-        public_id = parse_literal
-        require_space
-        system_id = parse_literal
-        skip_space
-      elsif @s.starts_with?("SYSTEM")
-        @s.skip(6)
-        require_space
-        system_id = parse_literal
+      if @s.starts_with?("PUBLIC") || @s.starts_with?("SYSTEM")
+        public_id, system_id = parse_external_id
         skip_space
       end
       @unread_declarations = true if system_id
@@ -150,8 +147,12 @@ module MarkupParser
           @unread_declarations = true
         when @s.starts_with?("<!ENTITY")
           parse_entity_declaration
-        when @s.starts_with?("<!ELEMENT"), @s.starts_with?("<!ATTLIST"), @s.starts_with?("<!NOTATION")
-          skip_declaration
+        when @s.starts_with?("<!ELEMENT")
+          parse_element_declaration
+        when @s.starts_with?("<!ATTLIST")
+          parse_attribute_list_declaration
+        when @s.starts_with?("<!NOTATION")
+          parse_notation_declaration
         else
           fail "Unexpected content in DOCTYPE"
         end
@@ -163,20 +164,34 @@ module MarkupParser
       require_space
       if @s.peek == '%'
         # Parameter entities are not expanded.
-        skip_declaration
+        @s.skip(1)
+        require_space
+        parse_name
+        require_space
+        if @s.peek == '"' || @s.peek == '\''
+          parse_entity_value
+        else
+          parse_external_id
+        end
+        finish_declaration
         return
       end
       name = parse_name
       require_space
       if @s.peek == '"' || @s.peek == '\''
         value = parse_entity_value
-        skip_space
-        expect('>')
+        finish_declaration
         # The first declaration of an entity is the binding one.
         @entities[name] = value unless declared?(name)
       else
+        parse_external_id
+        if skip_space && @s.starts_with?("NDATA")
+          @s.skip(5)
+          require_space
+          parse_name
+        end
+        finish_declaration
         @external_entities << name unless declared?(name)
-        skip_declaration
       end
     end
 
@@ -196,25 +211,212 @@ module MarkupParser
           break if char == quote
           if char == '&' && @s.peek == '#'
             io << parse_char_reference
+          elsif char == '&'
+            name = parse_name
+            expect(';')
+            io << '&' << name << ';'
+          elsif char == '%'
+            fail("'%' is not allowed in entity values here", at)
           else
-            fail("Invalid character", at) unless xml_char?(char)
+            fail("Invalid character", at) unless Chars.xml?(char)
             io << char
           end
         end
       end
     end
 
-    # Skips the rest of a markup declaration, through its closing `>`.
-    private def skip_declaration : Nil
+    private def finish_declaration : Nil
+      skip_space
+      expect('>')
+    end
+
+    # `SYSTEM "..."` or `PUBLIC "..." "..."`. Returns the public and system
+    # identifiers. The latter may only be missing in notation declarations.
+    private def parse_external_id(notation : Bool = false) : {String?, String?}
+      if @s.starts_with?("SYSTEM")
+        @s.skip(6)
+        require_space
+        {nil, parse_literal}
+      elsif @s.starts_with?("PUBLIC")
+        @s.skip(6)
+        require_space
+        public_id = parse_literal
+        had_space = skip_space
+        return {public_id, nil} if notation && @s.peek == '>'
+        fail "Expected whitespace" unless had_space
+        {public_id, parse_literal}
+      else
+        fail "Expected SYSTEM or PUBLIC"
+      end
+    end
+
+    private def parse_notation_declaration : Nil
+      @s.skip(10)
+      require_space
+      parse_name
+      require_space
+      parse_external_id(notation: true)
+      finish_declaration
+    end
+
+    private def parse_element_declaration : Nil
+      @s.skip(9)
+      require_space
+      parse_name
+      require_space
+      if @s.peek == '('
+        parse_content_model
+      else
+        at = @s.pos
+        fail("Invalid content specification", at) unless parse_name.in?("EMPTY", "ANY")
+      end
+      finish_declaration
+    end
+
+    # `(#PCDATA | a | b)*`, `(a, (b | c)+, d?)`
+    private def parse_content_model : Nil
+      @s.skip(1)
+      skip_space
+      unless @s.starts_with?("#PCDATA")
+        parse_content_group(1)
+        return
+      end
+      @s.skip(7)
+      skip_space
+      names = false
+      while @s.peek == '|'
+        @s.skip(1)
+        skip_space
+        parse_name
+        skip_space
+        names = true
+      end
+      expect(')')
+      if names
+        expect('*')
+      elsif @s.peek == '*'
+        @s.skip(1)
+      end
+    end
+
+    # A sequence or choice whose opening parenthesis is already consumed.
+    private def parse_content_group(depth : Int32) : Nil
+      fail "Content model is nested too deeply" if depth > MAX_DEPTH
+      separator = nil
       loop do
-        fail "Unterminated declaration in DOCTYPE" if @s.eof?
+        skip_space
+        if @s.peek == '('
+          @s.skip(1)
+          parse_content_group(depth + 1)
+        else
+          parse_name
+          skip_occurrence
+        end
+        skip_space
+        break if @s.peek == ')'
+        separator ||= @s.peek
+        fail "Expected ',', '|' or ')'" unless separator.in?(',', '|')
+        expect(separator)
+      end
+      @s.skip(1)
+      skip_occurrence
+    end
+
+    private def skip_occurrence : Nil
+      @s.skip(1) if @s.peek.in?('?', '*', '+')
+    end
+
+    private def parse_attribute_list_declaration : Nil
+      @s.skip(9)
+      require_space
+      parse_name
+      loop do
+        had_space = skip_space
+        break if @s.peek == '>'
+        fail "Expected whitespace" unless had_space
+        parse_name
+        require_space
+        parse_attribute_type
+        require_space
+        parse_attribute_default
+      end
+      @s.skip(1)
+    end
+
+    private def parse_attribute_type : Nil
+      if @s.peek == '('
+        parse_enumeration(names: false)
+        return
+      end
+      at = @s.pos
+      type = parse_name
+      if type == "NOTATION"
+        require_space
+        parse_enumeration(names: true)
+      elsif !ATTRIBUTE_TYPES.includes?(type)
+        fail("Invalid attribute type '#{type}'", at)
+      end
+    end
+
+    # `(a | b | c)`, of names or of name tokens.
+    private def parse_enumeration(names : Bool) : Nil
+      expect('(')
+      loop do
+        skip_space
+        if names
+          parse_name
+        else
+          fail "Expected a name token" unless Chars.name?(@s.peek)
+          while Chars.name?(@s.peek)
+            @s.advance
+          end
+        end
+        skip_space
+        break if @s.peek == ')'
+        expect('|')
+      end
+      @s.skip(1)
+    end
+
+    private def parse_attribute_default : Nil
+      if @s.peek == '#'
+        @s.skip(1)
+        at = @s.pos
+        case parse_name
+        when "REQUIRED", "IMPLIED"
+          return
+        when "FIXED"
+          require_space
+        else
+          fail("Invalid attribute default", at)
+        end
+      end
+      check_default_value
+    end
+
+    # Default values are not applied, only their syntax is checked.
+    private def check_default_value : Nil
+      quote = @s.peek
+      fail "Expected a quoted attribute value" unless quote == '"' || quote == '\''
+      @s.skip(1)
+      loop do
+        fail "Unterminated attribute value" if @s.eof?
+        at = @s.pos
         char = @s.advance
         case char
-        when '>'
+        when quote
           return
-        when '"', '\''
-          close = @s.index(char.to_s) || fail "Unterminated literal in DOCTYPE"
-          @s.pos = close + 1
+        when '<'
+          fail("'<' is not allowed in attribute values", at)
+        when '&'
+          if @s.peek == '#'
+            parse_char_reference
+          else
+            parse_name
+            expect(';')
+          end
+        else
+          fail("Invalid character", at) unless Chars.xml?(char)
         end
       end
     end
@@ -228,6 +430,7 @@ module MarkupParser
       @s.skip(1)
       name = parse_name
       element = Element.new(name)
+      names = AttributeNames.new
       loop do
         had_space = skip_space
         fail("Unclosed tag <#{name}>", open_at) if @s.eof?
@@ -253,8 +456,9 @@ module MarkupParser
           expect('=')
           skip_space
           value = parse_attribute_value
-          fail("Duplicate attribute '#{attribute_name}'", at) if element.has_attribute?(attribute_name)
-          element.attributes << Attribute.new(attribute_name, value)
+          fail("Duplicate attribute '#{attribute_name}'", at) unless names.add?(attribute_name, element.attributes)
+          references = @attribute_references.empty? ? nil : @attribute_references.dup
+          element.attributes << Attribute.new(attribute_name, value, references)
         end
       end
       @depth -= 1
@@ -287,7 +491,7 @@ module MarkupParser
         elsif @s.starts_with?("<?")
           flush_text(parent)
           parent << scan_processing_instruction
-        elsif name_start?(char_at(@s.pos + 1))
+        elsif Chars.name_start?(char_at(@s.pos + 1))
           flush_text(parent)
           parse_element(parent)
         else
@@ -312,9 +516,7 @@ module MarkupParser
       while index < size
         byte = @s.byte_at(index)
         break if byte == 0x3c || byte == 0x26
-        if byte < 0x20 && byte != 0x09 && byte != 0x0a
-          fail("Invalid character", index)
-        end
+        fail("Invalid character", index) if invalid_char_at?(index, byte)
         if byte == 0x3e && index >= start + 2 && @s.byte_at(index - 1) == 0x5d && @s.byte_at(index - 2) == 0x5d
           fail("']]>' is not allowed in text", index - 2)
         end
@@ -329,6 +531,7 @@ module MarkupParser
       at = @s.pos
       @s.skip(9)
       close = @s.index("]]>") || fail("Unterminated CDATA section", at)
+      check_chars(@s.pos, close)
       parent << CData.new(@s.slice(@s.pos, close))
       @s.pos = close + 3
     end
@@ -361,12 +564,13 @@ module MarkupParser
       quote = @s.peek
       fail "Expected a quoted attribute value" unless quote == '"' || quote == '\''
       @s.skip(1)
+      @attribute_references.clear
       String.build { |io| read_attribute_chars(io, quote) }
     end
 
     # Reads normalized attribute text up to *quote*, or to the end of the
     # current entity when *quote* is nil.
-    private def read_attribute_chars(io : IO, quote : Char?) : Nil
+    private def read_attribute_chars(io : String::Builder, quote : Char?) : Nil
       loop do
         if @s.eof?
           return if quote.nil?
@@ -390,13 +594,13 @@ module MarkupParser
         when '\t', '\n'
           io << ' '
         else
-          fail("Invalid character", at) unless xml_char?(char)
+          fail("Invalid character", at) unless Chars.xml?(char)
           io << char
         end
       end
     end
 
-    private def expand_attribute_entity(name : String, io : IO, at : Int32) : Nil
+    private def expand_attribute_entity(name : String, io : String::Builder, at : Int32) : Nil
       if text = PREDEFINED[name]?
         io << text
       elsif text = @entities[name]?
@@ -404,7 +608,9 @@ module MarkupParser
       elsif @external_entities.includes?(name)
         fail("External entity &#{name}; is not allowed in attribute values", at)
       elsif @unread_declarations
+        offset = io.bytesize
         io << '&' << name << ';'
+        @attribute_references << {offset, io.bytesize - offset}
       else
         fail("Undefined entity &#{name};", at)
       end
@@ -446,7 +652,7 @@ module MarkupParser
       expect(';')
       valid = code <= 0x10ffff && !(0xd800 <= code <= 0xdfff)
       char = valid ? code.chr : '\0'
-      fail("Character reference to an invalid character", at) unless valid && xml_char?(char)
+      fail("Character reference to an invalid character", at) unless valid && Chars.xml?(char)
       char
     end
 
@@ -455,6 +661,7 @@ module MarkupParser
       @s.skip(4)
       close = @s.index("--") || fail("Unterminated comment", at)
       fail("'--' is not allowed inside a comment", close) unless @s.byte_at?(close + 2) == 0x3e
+      check_chars(@s.pos, close)
       content = @s.slice(@s.pos, close)
       @s.pos = close + 3
       content
@@ -471,6 +678,7 @@ module MarkupParser
       end
       require_space
       close = @s.index("?>") || fail("Unterminated processing instruction", at)
+      check_chars(@s.pos, close)
       content = @s.slice(@s.pos, close)
       @s.pos = close + 2
       ProcessingInstruction.new(target, content)
@@ -480,9 +688,9 @@ module MarkupParser
 
     private def parse_name : String
       start = @s.pos
-      fail "Expected a name" unless name_start?(@s.peek)
+      fail "Expected a name" unless Chars.name_start?(@s.peek)
       @s.advance
-      while name_char?(@s.peek)
+      while Chars.name?(@s.peek)
         @s.advance
       end
       @s.slice(start, @s.pos)
@@ -494,9 +702,26 @@ module MarkupParser
       fail "Expected a quoted string" unless quote == '"' || quote == '\''
       @s.skip(1)
       close = @s.index(quote.to_s) || fail "Unterminated string"
+      check_chars(@s.pos, close)
       value = @s.slice(@s.pos, close)
       @s.pos = close + 1
       value
+    end
+
+    private def check_chars(from : Int32, to : Int32) : Nil
+      (from...to).each do |index|
+        fail("Invalid character", index) if invalid_char_at?(index, @s.byte_at(index))
+      end
+    end
+
+    # Whether *byte* at *index* starts a character that XML does not allow.
+    # Checking bytes is enough: U+FFFE and U+FFFF are EF BF BE and EF BF BF.
+    # A carriage return can only stem from a character reference here.
+    private def invalid_char_at?(index : Int32, byte : UInt8) : Bool
+      return byte != 0x09 && byte != 0x0a && byte != 0x0d if byte < 0x20
+      return false unless byte == 0xef && @s.byte_at?(index + 1) == 0xbf
+      last = @s.byte_at?(index + 2)
+      last == 0xbe || last == 0xbf
     end
 
     private def expect(char : Char) : Nil
@@ -523,32 +748,6 @@ module MarkupParser
     private def char_at(index : Int32) : Char
       return '\0' if index >= @s.size
       Char::Reader.new(@s.source, index).current_char
-    end
-
-    private def xml_char?(char : Char) : Bool
-      code = char.ord
-      return code == 0x09 || code == 0x0a || code == 0x0d if code < 0x20
-      code != 0xfffe && code != 0xffff
-    end
-
-    private def name_start?(char : Char) : Bool
-      return true if char.ascii_letter? || char == '_' || char == ':'
-      code = char.ord
-      return false if code < 0xc0
-      case code
-      when 0xc0..0xd6, 0xd8..0xf6, 0xf8..0x2ff, 0x370..0x37d, 0x37f..0x1fff,
-           0x200c..0x200d, 0x2070..0x218f, 0x2c00..0x2fef, 0x3001..0xd7ff,
-           0xf900..0xfdcf, 0xfdf0..0xfffd, 0x10000..0xeffff
-        true
-      else
-        false
-      end
-    end
-
-    private def name_char?(char : Char) : Bool
-      return true if name_start?(char) || char.ascii_number? || char == '-' || char == '.'
-      code = char.ord
-      code == 0xb7 || 0x300 <= code <= 0x36f || 0x203f <= code <= 0x2040
     end
 
     private def fail(message : String, at : Int32? = nil) : NoReturn

@@ -11,7 +11,7 @@ module MarkupParser
     RAW_TEXT_ELEMENTS = Serializer::RAW_TEXT_ELEMENTS
     RCDATA_ELEMENTS   = Set{"title", "textarea"}
     HEAD_ELEMENTS     = Set{
-      "base", "basefont", "bgsound", "link", "meta", "title", "script", "style", "noscript", "noframes",
+      "base", "basefont", "bgsound", "link", "meta", "title", "script", "style", "noscript", "noframes", "template",
     }
     HEADINGS = Set{"h1", "h2", "h3", "h4", "h5", "h6"}
 
@@ -24,12 +24,20 @@ module MarkupParser
     }
 
     # Elements that implied end tags and stray end tags never reach across.
-    SCOPE_BOUNDARIES = Set{"html", "table", "td", "th", "caption", "template", "object", "applet", "marquee"}
+    SCOPE_BOUNDARIES = Set{"html", "table", "td", "th", "caption", "template", "object", "applet", "marquee"} +
+                       Foreign::SVG_INTEGRATION + Foreign::MATHML_INTEGRATION
     TABLE_BOUNDARIES = Set{"html", "table", "template"}
     TABLE_PARTS      = Set{"table", "caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}
     TABLE_SECTIONS   = Set{"thead", "tbody", "tfoot"}
 
+    # End tags that only `TABLE_BOUNDARIES` stop.
+    WIDE_SCOPE_ENDS = TABLE_PARTS + Set{"svg", "math"}
+
     NO_NAMES = [] of String
+
+    # An open element. *name* is the lowercase tag name, *content* the kind of
+    # content its children are.
+    private record Open, element : Element, name : String, content : Foreign::Context
 
     private enum Mode
       BeforeHead
@@ -48,10 +56,15 @@ module MarkupParser
       source = source.gsub("\r\n", "\n").tr("\r", "\n") if source.includes?('\r')
       @s = Scanner.new(source)
       @doc = Document.new(html: true)
-      @stack = [] of Element
+      @stack = [] of Open
       @mode = Mode::BeforeHead
-      # Number of open <svg>/<math> elements.
-      @foreign = 0
+      # Whether </html> was seen with nothing but whitespace and comments since.
+      @after_html = false
+      # Character data waiting to be added to the current element. Buffering
+      # keeps text that arrives in pieces linear to build.
+      @text = IO::Memory.new
+      @html_names = AttributeNames.new
+      @body_names = AttributeNames.new
       # How many elements of each name are on the stack, so that looking for
       # an element that is not open costs nothing.
       @open = Hash(String, Int32).new(0)
@@ -69,6 +82,7 @@ module MarkupParser
       open_head if @mode.before_head?
       close_head if @mode.in_head?
       open_body if @mode.after_head?
+      flush_text
       @doc
     end
 
@@ -81,7 +95,7 @@ module MarkupParser
           handle_comment(scan_comment)
         elsif @s.starts_with_ci?("<!doctype")
           parse_doctype
-        elsif @foreign > 0 && @s.starts_with?("<![CDATA[")
+        elsif !content.html? && @s.starts_with?("<![CDATA[")
           @s.skip(9)
           close = @s.index("]]>")
           handle_text(@s.slice(@s.pos, close || @s.size))
@@ -122,6 +136,7 @@ module MarkupParser
       @s.skip(1)
       name = read_tag_name
       attributes = [] of Attribute
+      names = AttributeNames.new
       self_closing = false
       loop do
         skip_space
@@ -149,9 +164,7 @@ module MarkupParser
           value = read_attribute_value
         end
         # The first occurrence of an attribute wins.
-        unless attributes.any? { |attribute| attribute.name == attribute_name }
-          attributes << Attribute.new(attribute_name, value)
-        end
+        attributes << Attribute.new(attribute_name, value) if names.add?(attribute_name, attributes)
       end
       handle_start(name, attributes, self_closing)
     end
@@ -284,19 +297,20 @@ module MarkupParser
         @s.skip(2)
         return ""
       end
-      close = @s.index("-->")
-      close_bang = @s.index("--!>")
-      if close_bang && (close.nil? || close_bang < close)
-        content = @s.slice(@s.pos, close_bang)
-        @s.pos = close_bang + 4
-      elsif close
-        content = @s.slice(@s.pos, close)
-        @s.pos = close + 3
-      else
-        content = @s.slice(@s.pos, @s.size)
-        @s.pos = @s.size
+      start = from = @s.pos
+      # Ends at "-->" or "--!>", whichever comes first.
+      while dashes = @s.index("--", from)
+        if @s.starts_with?(">", dashes + 2)
+          @s.pos = dashes + 3
+          return @s.slice(start, dashes)
+        elsif @s.starts_with?("!>", dashes + 2)
+          @s.pos = dashes + 4
+          return @s.slice(start, dashes)
+        end
+        from = dashes + 1
       end
-      content
+      @s.pos = @s.size
+      @s.slice(start, @s.size)
     end
 
     private def scan_bogus_comment : String
@@ -379,8 +393,14 @@ module MarkupParser
 
     private def handle_text(text : String) : Nil
       return if text.empty?
-      if @mode.in_body?
-        current.append_text(text)
+      if @mode.in_body? || in_template?
+        if @after_html
+          # Not part of the body, so that serializing and parsing again does
+          # not add whitespace to it.
+          return if text.each_byte.all? { |byte| space_byte?(byte) }
+          @after_html = false
+        end
+        @text << text
         return
       end
 
@@ -390,7 +410,7 @@ module MarkupParser
       while leading < text.bytesize && space_byte?(text.to_unsafe[leading])
         leading += 1
       end
-      current.append_text(text.byte_slice(0, leading)) unless @mode.before_head?
+      @text << text.byte_slice(0, leading) unless @mode.before_head?
       rest = text.byte_slice(leading)
       return if rest.empty?
       case @mode
@@ -403,10 +423,15 @@ module MarkupParser
     end
 
     private def handle_comment(content : String) : Nil
-      (@stack.last? || @doc) << Comment.new(content)
+      if @stack.empty? || @after_html
+        @doc << Comment.new(content)
+      else
+        append(Comment.new(content))
+      end
     end
 
     private def handle_start(name : String, attributes : Array(Attribute), self_closing : Bool) : Nil
+      return in_body_start(name, attributes, self_closing) if in_template?
       case @mode
       in .before_head?
         case name
@@ -420,7 +445,7 @@ module MarkupParser
         end
       in .in_head?
         if name == "html"
-          merge_attributes(@html, attributes)
+          merge_attributes(@html, @html_names, attributes)
         elsif name == "head"
           # ignored
         elsif HEAD_ELEMENTS.includes?(name)
@@ -432,7 +457,7 @@ module MarkupParser
       in .after_head?
         case name
         when "html"
-          merge_attributes(@html, attributes)
+          merge_attributes(@html, @html_names, attributes)
         when "head"
           # ignored
         when "body", "frameset"
@@ -440,9 +465,10 @@ module MarkupParser
         else
           if HEAD_ELEMENTS.includes?(name) && name != "noscript" && (head = @head)
             # Head content after </head> still belongs to the head.
-            push(head)
+            push(head, "head")
             insert_element(name, attributes, self_closing)
-            truncate(1)
+            # A template stays open until its end tag.
+            truncate(1) unless in_template?
           else
             open_body
             handle_start(name, attributes, self_closing)
@@ -454,6 +480,11 @@ module MarkupParser
     end
 
     private def handle_end(name : String) : Nil
+      if in_template?
+        in_body_end(name)
+        truncate(1) if @mode.after_head? && !in_template?
+        return
+      end
       case @mode
       in .before_head?
         if name.in?("head", "body", "html", "br")
@@ -465,7 +496,7 @@ module MarkupParser
         when "head"
           close_head
         when "noscript"
-          truncate(@stack.size - 1) if current.name == "noscript"
+          truncate(@stack.size - 1) if current_name == "noscript"
         when "body", "html", "br"
           close_head
           handle_end(name)
@@ -481,21 +512,22 @@ module MarkupParser
     end
 
     private def in_body_start(name : String, attributes : Array(Attribute), self_closing : Bool) : Nil
+      @after_html = false
       case name
       when "html"
-        merge_attributes(@html, attributes)
+        merge_attributes(@html, @html_names, attributes)
         return
       when "body"
         body = @body
-        merge_attributes(body, attributes) if body && body.name == "body"
+        merge_attributes(body, @body_names, attributes) if body && body.name == "body"
         return
       when "head", "frameset"
         return
       end
 
-      if @foreign == 0
+      if content.html?
         close_implied(name)
-        parent_name = current.name
+        parent_name = current_name
         case name
         when "tr"
           push_new("tbody") if parent_name == "table"
@@ -517,17 +549,20 @@ module MarkupParser
       case name
       when "body", "html"
         # Later content still goes into the body.
+        @after_html = true if name == "html" && @open["template"] == 0
         return
       when "br"
-        in_body_start("br", [] of Attribute, false)
-        return
+        if content.html?
+          in_body_start("br", [] of Attribute, false)
+          return
+        end
       when "p"
         in_body_start("p", [] of Attribute, false) unless open_in_scope?("p")
       end
 
       heading = HEADINGS.includes?(name)
       return unless heading ? HEADINGS.any? { |h| @open[h] > 0 } : @open[name] > 0
-      boundaries = TABLE_PARTS.includes?(name) ? TABLE_BOUNDARIES : SCOPE_BOUNDARIES
+      boundaries = WIDE_SCOPE_ENDS.includes?(name) ? TABLE_BOUNDARIES : SCOPE_BOUNDARIES
       index = @stack.size - 1
       while index >= 2
         open_name = @stack[index].name
@@ -550,10 +585,10 @@ module MarkupParser
       when "dd", "dt"
         close_open({"dd", "dt"}, {"dl"})
       when "option"
-        truncate(@stack.size - 1) if current.name == "option"
+        truncate(@stack.size - 1) if current_name == "option"
       when "optgroup"
-        truncate(@stack.size - 1) if current.name == "option"
-        truncate(@stack.size - 1) if current.name == "optgroup"
+        truncate(@stack.size - 1) if current_name == "option"
+        truncate(@stack.size - 1) if current_name == "optgroup"
       when "a", "nobr", "button"
         close_open({name}, NO_NAMES)
       when "rb", "rp", "rt", "rtc"
@@ -568,7 +603,7 @@ module MarkupParser
         close_open({"caption", "thead", "tbody", "tfoot", "tr", "td", "th"}, NO_NAMES)
       end
       close_open({"p"}, {"button"}) if P_CLOSERS.includes?(name)
-      truncate(@stack.size - 1) if HEADINGS.includes?(name) && HEADINGS.includes?(current.name)
+      truncate(@stack.size - 1) if HEADINGS.includes?(name) && HEADINGS.includes?(current_name)
     end
 
     # Pops through the outermost open element named in *names*, looking no
@@ -602,12 +637,14 @@ module MarkupParser
     end
 
     private def insert_element(name : String, attributes : Array(Attribute), self_closing : Bool) : Nil
-      element = Element.new(name)
+      own = Foreign.own(content, name)
+      element = Element.new(own.svg? ? Foreign::SVG_ELEMENTS.fetch(name, name) : name)
       element.attributes.concat(attributes)
-      current << element
+      append(element)
 
-      if @foreign > 0 || name == "svg" || name == "math"
-        push(element) unless self_closing
+      unless own.html?
+        restore_case(element, own.svg? ? Foreign::SVG_ATTRIBUTES : Foreign::MATHML_ATTRIBUTES)
+        push(element, name) unless self_closing
         return
       end
       return if VOID_ELEMENTS.includes?(name)
@@ -618,29 +655,38 @@ module MarkupParser
         skip_newline if name == "textarea"
         element.append_text(read_raw_text(name, decode: true))
       else
-        push(element)
+        push(element, name)
         skip_newline if name == "pre" || name == "listing"
+      end
+    end
+
+    # The tokenizer lowercases all names, SVG and MathML have mixed-case ones.
+    private def restore_case(element : Element, names : Hash(String, String)) : Nil
+      element.attributes.each do |attribute|
+        if name = names[attribute.name]?
+          attribute.name = name
+        end
       end
     end
 
     private def open_html(attributes : Array(Attribute)? = nil) : Element
       if html = @html
-        merge_attributes(html, attributes) if attributes
+        merge_attributes(html, @html_names, attributes) if attributes
         return html
       end
       html = Element.new("html")
       html.attributes.concat(attributes) if attributes
       @doc << html
-      @stack << html
+      @stack << Open.new(html, "html", Foreign::Context::HTML)
       @html = html
     end
 
     private def open_head(attributes : Array(Attribute)? = nil) : Nil
-      html = open_html
+      open_html
       head = Element.new("head")
       head.attributes.concat(attributes) if attributes
-      html << head
-      @stack << head
+      append(head)
+      @stack << Open.new(head, "head", Foreign::Context::HTML)
       @head = head
       @mode = Mode::InHead
     end
@@ -651,44 +697,73 @@ module MarkupParser
     end
 
     private def open_body(name : String = "body", attributes : Array(Attribute)? = nil) : Nil
+      # An unclosed template after </head> may still be open.
+      truncate(1)
       body = Element.new(name)
       body.attributes.concat(attributes) if attributes
-      current << body
-      @stack << body
+      append(body)
+      @stack << Open.new(body, name, Foreign::Context::HTML)
       @body = body
       @mode = Mode::InBody
     end
 
-    private def merge_attributes(element : Element?, attributes : Array(Attribute)) : Nil
+    private def merge_attributes(element : Element?, names : AttributeNames, attributes : Array(Attribute)) : Nil
       return unless element
       attributes.each do |attribute|
-        element.attributes << attribute unless element.has_attribute?(attribute.name)
+        element.attributes << attribute if names.add?(attribute.name, element.attributes)
       end
     end
 
     private def current : Element
-      @stack.last
+      @stack.last.element
+    end
+
+    private def current_name : String
+      @stack.last.name
+    end
+
+    # Kind of content the parser is in.
+    private def content : Foreign::Context
+      @stack.last?.try(&.content) || Foreign::Context::HTML
+    end
+
+    # Whether a `<template>` in the head is open. Its content follows the rules
+    # of the body.
+    private def in_template? : Bool
+      !@mode.in_body? && @open["template"] > 0
+    end
+
+    private def append(node : Node) : Nil
+      flush_text
+      current << node
+    end
+
+    private def flush_text : Nil
+      return if @text.empty?
+      current.append_text(@text.to_s)
+      @text.clear
     end
 
     private def push_new(name : String) : Nil
       element = Element.new(name)
-      current << element
-      push(element)
+      append(element)
+      push(element, name)
     end
 
     # Past the depth limit elements are still added to the tree, as siblings.
-    private def push(element : Element) : Nil
+    private def push(element : Element, name : String) : Nil
       return if @stack.size >= MAX_DEPTH
-      @stack << element
-      @open[element.name] += 1
-      @foreign += 1 if element.name == "svg" || element.name == "math"
+      flush_text
+      own = Foreign.own(content, name)
+      @stack << Open.new(element, name, Foreign.content(own, name))
+      @open[name] += 1
     end
 
     private def truncate(size : Int32) : Nil
+      flush_text if @stack.size > size
       while @stack.size > size
-        element = @stack.pop
-        @open[element.name] -= 1 if @open[element.name] > 0
-        @foreign -= 1 if element.name == "svg" || element.name == "math"
+        name = @stack.pop.name
+        @open[name] -= 1 if @open[name] > 0
       end
     end
 
